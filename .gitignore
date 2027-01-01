@@ -1,0 +1,4 @@
+.venv/
+__pycache__/
+tulips_*.png
+*.mp4
