@@ -2,3 +2,4 @@ moderngl
 glfw
 numpy
 pillow
+imageio-ffmpeg

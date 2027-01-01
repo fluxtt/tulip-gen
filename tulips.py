@@ -5,10 +5,16 @@ The characters are the source code of this file. They fly up from the ground,
 make the stems and leaves, then make the petals. Then the flowers open.
 
 INSTALL
-    pip install moderngl glfw numpy pillow
+    pip install moderngl glfw numpy pillow imageio-ffmpeg
 
 RUN
     python tulips.py
+
+BUTTONS (at the bottom of the window)
+    Restart          play again from the start
+    Save MP4         save the full animation as a video, from the current view.
+                     The video goes in the same folder as this file.
+                     Click the button again to cancel.
 
 CONTROLS
     Drag the mouse   turn the view          R      play again from the start
@@ -18,11 +24,12 @@ CONTROLS
 
 OTHER MODES (no window)
     python tulips.py --snapshot 14 out.png    save one frame at 14 seconds
-    python tulips.py --record out.mp4         save a video (needs ffmpeg)
+    python tulips.py --record out.mp4         save a video
 """
 
 import argparse
 import math
+import shutil
 import subprocess
 import sys
 import time
@@ -63,17 +70,22 @@ FLOWERS = [
         light=(0.82, 0.70, 1.00), deep=(0.52, 0.30, 0.88),
         stem=[(0.14, -1.9, 0.10), (0.18, -1.1, 0.10),
               (0.66, -0.5, 0.15), (0.68, 0.20, 0.10)],
-        size=0.94, spin=52, delay=0.9,
+        size=0.94, spin=52, delay=1.3,
         leaves=[(12, 1.60, 0.160, 0.66), (-70, 1.35, 0.150, 0.60)],
     ),
 ]
 
 # Timeline, in seconds, for each flower (its "delay" is added to these).
-T_STEM = (0.2, 2.6)        # the stem grows
-T_LEAF = (1.8, 4.2)        # the leaves grow
-T_PETAL = (3.6, 7.4)       # the petals form, as a closed bud
-T_OPEN = (6.6, 10.5)       # the bud opens
-T_END = 20.0               # length of a recorded video
+# Each pair is (first character leaves the ground, last character leaves it).
+# The stages overlap: the first petals land as the top of the stem is completed.
+T_STEM = (0.0, 5.4)        # the stem grows
+T_LEAF = (1.8, 7.4)        # the leaves grow
+T_PETAL = (4.3, 10.6)      # the petals form, as a closed bud
+T_OPEN = (7.6, 17.0)       # the bud opens, while the petals still form
+FLY_STEM, FLY_LEAF, FLY_PETAL = 1.7, 2.0, 2.6     # flight time of one character
+T_END = 24.0               # length of a saved video
+VIDEO_FPS = 60
+VIDEO_HEIGHT = 1200        # the width follows the shape of the window
 
 rng = np.random.default_rng(7)
 
@@ -227,7 +239,7 @@ def build_part(flower, closed, opened, color_of, birth_of, dur, text_at):
     sp = bezier(flower["stem"], rng.uniform(0.0, 0.35, n) * v)[0]
     ang, rad = rng.uniform(0, 2 * math.pi, n), 0.05 + 0.30 * rng.random(n) ** 1.5
     start = sp + np.c_[np.cos(ang) * rad, rng.uniform(-0.2, 0.1, n), np.sin(ang) * rad]
-    birth = birth_of(u, v) + rng.uniform(0, 0.55, n) + flower["delay"]
+    birth = birth_of(u, v) + rng.uniform(0, 0.7, n) + flower["delay"]
     glyph = np.array([ord(SOURCE[(text_at + i) % len(SOURCE)]) - 32 for i in range(n)])
     inst = np.c_[closed(u, v), opened(u, v), ra, rb, ua, ub, start, color_of(u, v),
                  birth, np.full(n, dur), glyph, rng.random(n),
@@ -237,7 +249,7 @@ def build_part(flower, closed, opened, color_of, birth_of, dur, text_at):
     nu, nv = 41, 81
     gu, gv = np.meshgrid(np.linspace(-1, 1, nu), np.linspace(1e-3, 0.998, nv))
     gu, gv = gu.ravel(), gv.ravel()
-    gbirth = birth_of(gu, gv) + 0.45 + flower["delay"]
+    gbirth = birth_of(gu, gv) + 0.55 + flower["delay"]
     verts = np.c_[closed(gu, gv), opened(gu, gv), color_of(gu, gv), gbirth,
                   np.full(len(gu), dur), np.tile(open_t, (len(gu), 1))].astype("f4")
     i = (np.arange(nv - 1)[:, None] * nu + np.arange(nu - 1)).ravel()
@@ -282,14 +294,14 @@ def build_scene():
             return lambda u, v: t[0] + late + v * (span - late)
 
         stem = stem_surface(fl)
-        add(fl, stem, stem, green, grows(T_STEM), 0.9)
+        add(fl, stem, stem, green, grows(T_STEM), FLY_STEM)
         for i, leaf in enumerate(fl["leaves"]):
             f = leaf_surface(fl, *leaf)
-            add(fl, f, f, green, grows(T_LEAF, 0.35 * i), 1.0)
+            add(fl, f, f, green, grows(T_LEAF, 0.7 * i), FLY_LEAF)
         for i in range(6):
-            late = 0.0 if i % 2 == 0 else 0.7     # inner petals form first
+            late = 0.0 if i % 2 == 0 else 0.5     # inner petals form first
             add(fl, petal_surface(fl, i, False), petal_surface(fl, i, True),
-                lambda u, v, o=i % 2 == 1: petal_color(u, v, o), grows(T_PETAL, late), 1.5)
+                lambda u, v, o=i % 2 == 1: petal_color(u, v, o), grows(T_PETAL, late), FLY_PETAL)
 
     # Loose characters that float around the flowers.
     heads = [bezier(f["stem"], 1.0)[0] + np.array([0, 0.5, 0]) for f in FLOWERS]
@@ -297,7 +309,7 @@ def build_scene():
     offset = unit(rng.normal(size=(MOTES, 3))) * (0.75 + 0.9 * rng.random((MOTES, 1)))
     center = np.array(heads)[who] + offset
     color = np.array([FLOWERS[w]["light"] for w in who]) * 0.8
-    born = np.array([FLOWERS[w]["delay"] for w in who]) + T_OPEN[0] + 5 * rng.random(MOTES)
+    born = np.array([FLOWERS[w]["delay"] for w in who]) + T_OPEN[0] + 9 * rng.random(MOTES)
     motes = np.c_[center, color, born, rng.integers(1, 95, MOTES), rng.random(MOTES)].astype("f4")
     return np.concatenate(insts), np.concatenate(verts), np.concatenate(tris), motes
 
@@ -310,7 +322,7 @@ COMMON = """
 #version 330
 uniform mat4 view, proj;
 uniform float time;
-float ease(float x) { x = clamp(x, 0., 1.); return x*x*x*(x*(x*6.-15.)+10.); }
+float ease(float x) { x = clamp(x, 0., 1.); return x*x*(3.-2.*x); }
 float opening(vec2 t) {
     float o = ease((time - t.x) / (t.y - t.x));
     return o * (1. + 0.035 * sin((time - t.y) * 0.9) * smoothstep(t.y, t.y + 2., time));
@@ -519,31 +531,38 @@ class Scene:
         self.p_final["scene"], self.p_final["glow1"], self.p_final["glow2"] = 0, 1, 2
         self.p_mesh["body"] = BODY
         self.p_final["bloom"] = BLOOM
-        self.size = None
+        self.targets = {}
 
-    def resize(self, size):
-        if size == self.size:
-            return
-        for o in getattr(self, "owned", []):
+    def release_targets(self, slot):
+        for o in self.targets.pop(slot, {}).get("owned", []):
             o.release()
-        self.size, ctx, self.owned = size, self.ctx, []
 
-        def target(s):
-            tex = ctx.texture(s, 4, dtype="f2")
-            tex.repeat_x = tex.repeat_y = False
-            fbo = ctx.framebuffer([tex])
-            self.owned += [fbo, tex]
-            return tex, fbo
+    def use_targets(self, slot, size):
+        """Get the off-screen pictures for a slot ("window" or "video")."""
+        if self.targets.get(slot, {}).get("size") != size:
+            self.release_targets(slot)
+            ctx, owned = self.ctx, []
 
-        color = ctx.renderbuffer(size, 4, samples=4, dtype="f2")
-        depth = ctx.depth_renderbuffer(size, samples=4)
-        self.msaa = ctx.framebuffer([color], depth)
-        self.owned += [self.msaa, color, depth]
-        self.scene_tex, self.scene_fbo = target(size)
-        self.levels = []
-        for div in (4, 12):
-            s = (max(1, size[0] // div), max(1, size[1] // div))
-            self.levels.append((s, target(s), target(s)))
+            def target(s):
+                tex = ctx.texture(s, 4, dtype="f2")
+                tex.repeat_x = tex.repeat_y = False
+                fbo = ctx.framebuffer([tex])
+                owned.extend([fbo, tex])
+                return tex, fbo
+
+            color = ctx.renderbuffer(size, 4, samples=4, dtype="f2")
+            depth = ctx.depth_renderbuffer(size, samples=4)
+            msaa = ctx.framebuffer([color], depth)
+            owned.extend([msaa, color, depth])
+            levels = []
+            for div in (4, 12):
+                s = (max(1, size[0] // div), max(1, size[1] // div))
+                levels.append((s, target(s), target(s)))
+            self.targets[slot] = dict(size=size, owned=owned, msaa=msaa,
+                                      scene=target(size), levels=levels)
+        t = self.targets[slot]
+        self.size, self.msaa, self.levels = size, t["msaa"], t["levels"]
+        self.scene_tex, self.scene_fbo = t["scene"]
 
     def camera(self, yaw, pitch, zoom):
         aspect = self.size[0] / self.size[1]
@@ -564,9 +583,9 @@ class Scene:
             p["proj"].write(proj.T.astype("f4").tobytes())
             p["view"].write((move @ rx @ ry @ look).T.astype("f4").tobytes())
 
-    def render(self, out, size, t, yaw=0.0, pitch=0.16, zoom=1.0):
+    def render(self, out, size, t, yaw=0.0, pitch=0.16, zoom=1.0, slot="window"):
         ctx = self.ctx
-        self.resize(size)
+        self.use_targets(slot, size)
         self.camera(yaw + AUTO_TURN * math.sin(t * 0.28), pitch, zoom)
         for p in (self.p_glyph, self.p_mote, self.p_mesh):
             p["time"] = t
@@ -608,6 +627,148 @@ def read_image(fbo, size):
 
 
 # =============================================================================
+# BUTTONS AND VIDEO
+# =============================================================================
+
+OVERLAY_VS = """
+#version 330
+uniform vec4 rect;      // left, bottom, width, height, from 0 to 1
+out vec2 uv;
+void main() {
+    uv = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    gl_Position = vec4((rect.xy + uv * rect.zw) * 2. - 1., 0., 1.);
+}
+"""
+
+OVERLAY_FS = """
+#version 330
+uniform sampler2D tex;
+in vec2 uv; out vec4 frag;
+void main() { frag = texture(tex, uv); }
+"""
+
+
+def ui_font(px):
+    for name in ("segoeui.ttf", "DejaVuSans.ttf", "Arial.ttf"):
+        try:
+            return ImageFont.truetype(name, px)
+        except OSError:
+            pass
+    return ImageFont.load_default(px)
+
+
+class Buttons:
+    """A row of small buttons in the bottom centre of the window."""
+    W, H, GAP, BOTTOM = 112, 30, 10, 16
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.prog = ctx.program(vertex_shader=OVERLAY_VS, fragment_shader=OVERLAY_FS)
+        self.vao = ctx.vertex_array(self.prog, [])
+        self.cache = {}
+
+    def rects(self, size, scale):
+        """(left, top, width, height) of each button, in pixels."""
+        w, h, gap = (round(n * scale) for n in (self.W, self.H, self.GAP))
+        x = (size[0] - 2 * w - gap) // 2
+        y = size[1] - h - round(self.BOTTOM * scale)
+        return {"restart": (x, y, w, h), "save": (x + w + gap, y, w, h)}
+
+    def hit(self, pos, size, scale):
+        for name, (x, y, w, h) in self.rects(size, scale).items():
+            if x <= pos[0] < x + w and y <= pos[1] < y + h:
+                return name
+        return None
+
+    def picture(self, name, label, state, fill, w, h):
+        key = (label, state, round(fill, 2), w, h)
+        old_key, tex = self.cache.get(name, (None, None))
+        if key == old_key:
+            return tex
+        k = 3                                    # draw large, then make smaller
+        img = Image.new("RGBA", (w * k, h * k), (30, 30, 36, 0))
+        d = ImageDraw.Draw(img)
+        box, rad = (k, k, w * k - k - 1, h * k - k - 1), h * k // 2
+        back = {"hover": (52, 50, 62, 235), "off": (18, 18, 22, 160)}.get(state, (28, 28, 34, 215))
+        d.rounded_rectangle(box, rad, fill=back)
+        if fill > 0:                             # progress of the video
+            bar = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            ImageDraw.Draw(bar).rounded_rectangle(box, rad, fill=(112, 84, 168, 255))
+            edge = int(w * k * fill)
+            img.paste(bar.crop((0, 0, edge, h * k)), (0, 0), bar.crop((0, 0, edge, h * k)))
+        d.rounded_rectangle(box, rad, outline=(150, 145, 165, 90 if state == "off" else 170), width=k)
+        d.text((w * k / 2, h * k / 2), label, font=ui_font(round(h * k * 0.43)), anchor="mm",
+               fill=(235, 232, 240, 90 if state == "off" else 255))
+        img = img.resize((w, h), Image.Resampling.LANCZOS).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        if tex:
+            tex.release()
+        tex = self.ctx.texture((w, h), 4, img.tobytes(), alignment=1)
+        self.cache[name] = (key, tex)
+        return tex
+
+    def quad(self, tex, x, y, w, h, size):
+        tex.use(0)
+        self.prog["rect"] = (x / size[0], 1 - (y + h) / size[1], w / size[0], h / size[1])
+        self.vao.render(moderngl.TRIANGLE_STRIP, vertices=4)
+
+    def draw(self, size, scale, labels, states, fills):
+        self.ctx.enable_only(moderngl.BLEND)
+        self.ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+        for name, (x, y, w, h) in self.rects(size, scale).items():
+            tex = self.picture(name, labels[name], states[name], fills.get(name, 0), w, h)
+            self.quad(tex, x, y, w, h, size)
+
+
+def find_ffmpeg():
+    """Use the ffmpeg on this computer, or the one from imageio-ffmpeg."""
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        try:
+            import imageio_ffmpeg
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except (ImportError, RuntimeError):
+            raise RuntimeError("ffmpeg not found. Run: pip install imageio-ffmpeg") from None
+    return exe
+
+
+class VideoWriter:
+    """Makes the animation again from the start, one frame at a time."""
+
+    def __init__(self, scene, path, size, fps, view=(0.0, 0.16, 1.0)):
+        self.scene, self.path, self.size, self.fps, self.view = scene, Path(path), size, fps, view
+        self.frame, self.total = 0, int(T_END * fps / SPEED)
+        cmd = [find_ffmpeg(), "-y", "-loglevel", "error", "-f", "rawvideo",
+               "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-",
+               "-vf", "vflip", "-c:v", "libx264", "-crf", "18", "-preset", "fast",
+               "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(self.path)]
+        self.ff = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        self.tex = scene.ctx.texture(size, 4)
+        self.fbo = scene.ctx.framebuffer([self.tex])
+
+    def step(self):
+        """Write one frame. Returns True when the video is complete."""
+        t = self.frame / self.fps * SPEED
+        self.scene.render(self.fbo, self.size, t, *self.view, slot="video")
+        self.ff.stdin.write(self.fbo.read(components=3, alignment=1))
+        self.frame += 1
+        return self.frame >= self.total
+
+    def close(self, cancel=False):
+        """Complete the file. Returns True if the file is good."""
+        try:
+            self.ff.stdin.close()
+        except OSError:
+            pass
+        good = self.ff.wait() == 0 and not cancel
+        if not good:
+            self.path.unlink(missing_ok=True)
+        self.fbo.release()
+        self.tex.release()
+        self.scene.release_targets("video")
+        return good
+
+
+# =============================================================================
 # WINDOW
 # =============================================================================
 
@@ -629,10 +790,48 @@ def run_window():
     glfw.swap_interval(1)
     ctx = moderngl.create_context(require=330)
     scene = Scene(ctx)
+    buttons = Buttons(ctx)
+    hand = glfw.create_standard_cursor(glfw.HAND_CURSOR)
     print(f"{scene.count:,} characters on {ctx.info['GL_RENDERER']}")
 
     st = dict(t=0.0, yaw=0.0, pitch=0.16, zoom=1.0, paused=False, drag=None, shot=False,
-              full=False, rect=(100, 100, *WINDOW_SIZE))
+              full=False, rect=(100, 100, *WINDOW_SIZE), video=None, note="", note_end=0.0)
+
+    def ui():
+        """Window size in pixels, button scale, and mouse position in pixels."""
+        size, win_size = glfw.get_framebuffer_size(win), glfw.get_window_size(win)
+        x, y = glfw.get_cursor_pos(win)
+        k = size[0] / max(1, win_size[0])
+        return size, glfw.get_window_content_scale(win)[0], (x * k, y * k)
+
+    def note(text, seconds=4.0):
+        st["note"], st["note_end"] = text, time.perf_counter() + seconds
+
+    def start_video():
+        size = ui()[0]
+        width = min(2560, VIDEO_HEIGHT * size[0] / size[1])
+        height = width * size[1] / size[0]
+        path = Path(__file__).resolve().parent / time.strftime("tulips_%Y%m%d_%H%M%S.mp4")
+        try:
+            st["video"] = VideoWriter(scene, path, (int(width) // 2 * 2, int(height) // 2 * 2),
+                                      VIDEO_FPS, (st["yaw"], st["pitch"], st["zoom"]))
+        except (RuntimeError, OSError) as err:
+            print(err)
+            note("No ffmpeg")
+
+    def stop_video(cancel=False):
+        video, st["video"] = st["video"], None
+        if video.close(cancel):
+            print("Saved", video.path)
+            note("Saved")
+        else:
+            note("Cancelled" if cancel else "Save failed")
+
+    def press(name):
+        if name == "save":
+            stop_video(cancel=True) if st["video"] else start_video()
+        elif name == "restart" and not st["video"]:
+            st["t"], st["paused"] = 0.0, False
 
     def on_key(w, key, scancode, action, mods):
         if action != glfw.PRESS:
@@ -640,7 +839,7 @@ def run_window():
         if key == glfw.KEY_ESCAPE:
             glfw.set_window_should_close(w, True)
         elif key == glfw.KEY_R:
-            st["t"] = 0.0
+            press("restart")
         elif key == glfw.KEY_SPACE:
             st["paused"] = not st["paused"]
         elif key == glfw.KEY_S:
@@ -658,6 +857,11 @@ def run_window():
 
     def on_button(w, button, action, mods):
         if button == glfw.MOUSE_BUTTON_LEFT:
+            size, scale, pos = ui()
+            name = buttons.hit(pos, size, scale) if action == glfw.PRESS else None
+            if name:
+                press(name)
+                return
             st["drag"] = glfw.get_cursor_pos(w) if action == glfw.PRESS else None
 
     def on_move(w, x, y):
@@ -678,19 +882,54 @@ def run_window():
     last = time.perf_counter()
     while not glfw.window_should_close(win):
         now = time.perf_counter()
-        if not st["paused"]:
+        if not st["paused"] and not st["video"]:
             st["t"] += min(now - last, 0.1) * SPEED
         last = now
-        size = glfw.get_framebuffer_size(win)
+        size, scale, mouse = ui()
+        if st["video"]:
+            # Make as many video frames as possible, but keep the window alive.
+            try:
+                while time.perf_counter() - now < 0.05:
+                    if st["video"].step():
+                        stop_video()
+                        break
+            except OSError as err:
+                print("ffmpeg stopped:", err)
+                stop_video()
         if size[0] > 0 and size[1] > 0:       # the size is 0 when minimised
-            scene.render(ctx.screen, size, st["t"], st["yaw"], st["pitch"], st["zoom"])
+            video = st["video"]
+            if video:                         # show the frame that was saved
+                ctx.screen.use()
+                ctx.screen.viewport = (0, 0, *size)
+                ctx.screen.clear()
+                ctx.enable_only(moderngl.NOTHING)
+                k = min(size[0] / video.size[0], size[1] / video.size[1])
+                w, h = video.size[0] * k, video.size[1] * k
+                buttons.quad(video.tex, (size[0] - w) / 2, (size[1] - h) / 2, w, h, size)
+            else:
+                scene.render(ctx.screen, size, st["t"], st["yaw"], st["pitch"], st["zoom"])
             if st["shot"]:
                 name = time.strftime("tulips_%Y%m%d_%H%M%S.png")
                 read_image(ctx.screen, size).save(name)
                 print("Saved", name)
                 st["shot"] = False
+
+            over = buttons.hit(mouse, size, scale)
+            glfw.set_cursor(win, hand if over else None)
+            states = {n: "hover" if over == n else "" for n in ("restart", "save")}
+            label, fill = "Save MP4", 0.0
+            if video:
+                fill = video.frame / video.total
+                label = "Cancel" if over == "save" else f"Saving {fill:.0%}"
+                states["restart"] = "off"
+            elif now < st["note_end"]:
+                label = st["note"]
+            buttons.draw(size, scale, {"restart": "Restart", "save": label},
+                         states, {"save": fill})
         glfw.swap_buffers(win)
         glfw.poll_events()
+    if st["video"]:
+        stop_video(cancel=True)
     glfw.terminate()
 
 
@@ -714,15 +953,12 @@ def main():
         scene.render(fbo, size, float(args.snapshot[0]))
         read_image(fbo, size).save(args.snapshot[1])
     elif args.record:
-        scene, fbo = headless(size)
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-               "-s", f"{size[0]}x{size[1]}", "-r", str(args.fps), "-i", "-", "-vf", "vflip",
-               "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", args.record]
-        with subprocess.Popen(cmd, stdin=subprocess.PIPE) as ff:
-            for i in range(int(T_END * args.fps)):
-                scene.render(fbo, size, i / args.fps * SPEED)
-                ff.stdin.write(fbo.read(components=3, alignment=1))
-            ff.stdin.close()
+        scene, _ = headless(size)
+        video = VideoWriter(scene, args.record, size, args.fps)
+        while not video.step():
+            pass
+        if not video.close():
+            sys.exit("ffmpeg did not save the video.")
     else:
         run_window()
 
